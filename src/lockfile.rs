@@ -16,6 +16,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+use serde::Deserialize;
+
 /// A single resolved dependency from a lockfile: an exact `name@version` plus
 /// whether it is dev-only (used to support `--prod-only`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -69,14 +71,21 @@ pub struct LockfileResolution {
     pub kind: LockfileKind,
     /// The deduped resolved dependencies.
     pub deps: Vec<ResolvedDep>,
+    /// The raw lockfile text, for building the dependency graph.
+    pub content: String,
 }
 
 /// Resolve the highest-priority lockfile present in `dir`.
 ///
-/// Returns `None` when no supported lockfile is found, or when the present
-/// lockfile could not be read or parsed into any entries.
-#[must_use]
-pub fn resolve_lockfile(dir: &Path) -> Option<LockfileResolution> {
+/// Returns `Ok(None)` when no supported lockfile is found, or none of those
+/// present lists any registry package.
+///
+/// # Errors
+///
+/// Returns a message when a lockfile exists but cannot be read or parsed. That is
+/// deliberately not a silent fallback to a less exact source: a corrupt lockfile
+/// must not turn into a clean-looking scan.
+pub fn resolve_lockfile(dir: &Path) -> Result<Option<LockfileResolution>, String> {
     for kind in [
         LockfileKind::Pnpm,
         LockfileKind::Npm,
@@ -84,20 +93,39 @@ pub fn resolve_lockfile(dir: &Path) -> Option<LockfileResolution> {
         LockfileKind::Bun,
     ] {
         let path = dir.join(kind.filename());
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(format!("could not read {}: {err}", kind.filename())),
         };
         let deps = match kind {
             LockfileKind::Pnpm => parse_pnpm_lock(&content),
             LockfileKind::Npm => parse_npm_lock(&content),
             LockfileKind::Yarn => parse_yarn_lock(&content),
             LockfileKind::Bun => parse_bun_lock(&content),
-        };
+        }
+        .map_err(|err| format!("could not parse {}: {err}", kind.filename()))?;
         if !deps.is_empty() {
-            return Some(LockfileResolution { kind, deps });
+            return Ok(Some(LockfileResolution {
+                kind,
+                deps,
+                content,
+            }));
         }
     }
-    None
+    Ok(None)
+}
+
+/// The registry name behind a dependency entry, following npm aliases:
+/// `"old-lodash": "npm:lodash@4.17.15"` installs `lodash`, and advisories are
+/// published against `lodash`. Any other spec keeps the declared name.
+#[must_use]
+pub fn real_name<'a>(name: &'a str, spec: &'a str) -> &'a str {
+    // Yarn Berry prefixes every range with `npm:`, so only `npm:<name>@<range>`
+    // (an `@` past the first character) is an alias.
+    spec.strip_prefix("npm:")
+        .and_then(|target| target.rfind('@').filter(|&at| at > 0).map(|at| &target[..at]))
+        .unwrap_or(name)
 }
 
 /// Dedupe a list of resolved deps by `(name, version)`, preserving the first
@@ -128,7 +156,7 @@ fn dedupe(mut deps: Vec<ResolvedDep>) -> Vec<ResolvedDep> {
 /// suffix). Returns `None` for non-registry specifiers (`file:`, `link:`,
 /// `workspace:`, `git`, URLs) whose "version" is not a semver string.
 #[must_use]
-fn split_name_version(raw: &str) -> Option<(String, String)> {
+pub fn split_name_version(raw: &str) -> Option<(String, String)> {
     let key = raw.trim().trim_start_matches('/');
     if key.is_empty() {
         return None;
@@ -153,46 +181,66 @@ fn split_name_version(raw: &str) -> Option<(String, String)> {
     Some((name.to_string(), version.to_string()))
 }
 
+/// The YAML documents in a `pnpm-lock.yaml`. Newer pnpm versions can write two:
+/// first the tooling (pnpm itself and `configDependencies`), then the project.
+///
+/// # Errors
+///
+/// Returns a message when the content is not YAML mappings.
+pub fn pnpm_documents(content: &str) -> Result<Vec<serde_yaml_ng::Value>, String> {
+    let documents = serde_yaml_ng::Deserializer::from_str(content)
+        .map(serde_yaml_ng::Value::deserialize)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    if documents.is_empty() || !documents.iter().all(serde_yaml_ng::Value::is_mapping) {
+        return Err("expected a YAML mapping".to_string());
+    }
+    Ok(documents)
+}
+
 /// Parse `pnpm-lock.yaml`. Resolved versions live in the `packages:` (v6) or
 /// `snapshots:` (v9) section keys.
-#[must_use]
-pub fn parse_pnpm_lock(content: &str) -> Vec<ResolvedDep> {
-    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content) else {
-        return Vec::new();
-    };
-    let Some(root) = value.as_mapping() else {
-        return Vec::new();
-    };
+///
+/// # Errors
+///
+/// Returns a message when the content is not a pnpm lockfile.
+pub fn parse_pnpm_lock(content: &str) -> Result<Vec<ResolvedDep>, String> {
     let mut deps = Vec::new();
-    for section in ["packages", "snapshots"] {
-        let Some(map) = root.get(section).and_then(serde_yaml_ng::Value::as_mapping) else {
-            continue;
-        };
-        for key in map.keys().filter_map(serde_yaml_ng::Value::as_str) {
-            if let Some((name, version)) = split_name_version(key) {
-                deps.push(ResolvedDep {
-                    name,
-                    version,
-                    dev: false,
-                });
+    for document in &pnpm_documents(content)? {
+        for section in ["packages", "snapshots"] {
+            let Some(map) = document
+                .get(section)
+                .and_then(serde_yaml_ng::Value::as_mapping)
+            else {
+                continue;
+            };
+            for key in map.keys().filter_map(serde_yaml_ng::Value::as_str) {
+                if let Some((name, version)) = split_name_version(key) {
+                    deps.push(ResolvedDep {
+                        name,
+                        version,
+                        dev: false,
+                    });
+                }
             }
         }
     }
-    dedupe(deps)
+    Ok(dedupe(deps))
 }
 
 /// Parse `package-lock.json` (lockfileVersion 2/3). The `packages` object keys
 /// are `node_modules/<name>` paths; each value carries a `version` and an
-/// optional `dev` flag.
-#[must_use]
-pub fn parse_npm_lock(content: &str) -> Vec<ResolvedDep> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return Vec::new();
-    };
+/// optional `dev` flag. Aliased installs carry the registry package in `name`.
+///
+/// # Errors
+///
+/// Returns a message when the content is not valid JSON.
+pub fn parse_npm_lock(content: &str) -> Result<Vec<ResolvedDep>, String> {
+    let value: serde_json::Value = serde_json::from_str(content).map_err(|e| e.to_string())?;
     let mut deps = Vec::new();
     if let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) {
         for (path, entry) in packages {
-            let Some(name) = name_from_npm_path(path) else {
+            let Some(name) = npm_entry_name(path, entry) else {
                 continue;
             };
             let Some(version) = entry.get("version").and_then(serde_json::Value::as_str) else {
@@ -216,7 +264,7 @@ pub fn parse_npm_lock(content: &str) -> Vec<ResolvedDep> {
     {
         collect_npm_v1_dependencies(map, &mut deps);
     }
-    dedupe(deps)
+    Ok(dedupe(deps))
 }
 
 /// Extract the package name from a `package-lock.json` v2/v3 path key such as
@@ -236,6 +284,19 @@ fn name_from_npm_path(path: &str) -> Option<String> {
     }
 }
 
+/// The registry name of a v2/v3 `packages` entry: its explicit `name` (written
+/// for aliased installs), else the name in its `node_modules/` path.
+#[must_use]
+pub fn npm_entry_name(path: &str, entry: &serde_json::Value) -> Option<String> {
+    let installed_as = name_from_npm_path(path)?;
+    Some(
+        entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map_or(installed_as, String::from),
+    )
+}
+
 /// Recursively collect deps from a lockfileVersion-1 `dependencies` tree.
 fn collect_npm_v1_dependencies(
     map: &serde_json::Map<String, serde_json::Value>,
@@ -247,11 +308,12 @@ fn collect_npm_v1_dependencies(
                 .get("dev")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false);
-            deps.push(ResolvedDep {
-                name: name.clone(),
-                version: version.to_string(),
-                dev,
-            });
+            // v1 records an alias inside the version: `npm:lodash@4.17.15`.
+            let (name, version) = version
+                .strip_prefix("npm:")
+                .and_then(split_name_version)
+                .unwrap_or_else(|| (name.clone(), version.to_string()));
+            deps.push(ResolvedDep { name, version, dev });
         }
         if let Some(nested) = entry
             .get("dependencies")
@@ -262,67 +324,57 @@ fn collect_npm_v1_dependencies(
     }
 }
 
-/// Parse `yarn.lock`. Handles both classic (v1, custom syntax) and Berry (v2+,
-/// valid YAML) by scanning for descriptor headers (unindented lines ending in
-/// `:`) followed by an indented `version` line.
-#[must_use]
-pub fn parse_yarn_lock(content: &str) -> Vec<ResolvedDep> {
-    let mut deps = Vec::new();
-    let mut current_name: Option<String> = None;
-    for line in content.lines() {
-        if line.is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indented = line.starts_with(' ') || line.starts_with('\t');
-        if !indented && line.trim_end().ends_with(':') {
-            current_name = yarn_name_from_descriptor(line.trim_end().trim_end_matches(':'));
-        } else if indented {
-            let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("version") {
-                let version = rest.trim().trim_matches([':', ' ', '"']).to_string();
-                if let Some(name) = current_name.take()
-                    && !version.is_empty()
-                {
-                    deps.push(ResolvedDep {
-                        name,
-                        version,
-                        dev: false,
-                    });
-                }
-            }
-        }
-    }
-    dedupe(deps)
+/// Parse `yarn.lock`, both classic (v1) and Berry (v2+).
+///
+/// # Errors
+///
+/// Returns a message when the content is not a valid yarn lockfile.
+pub fn parse_yarn_lock(content: &str) -> Result<Vec<ResolvedDep>, String> {
+    let lockfile = yarn_lock_parser::parse_str(content).map_err(|e| e.to_string())?;
+    let deps = lockfile
+        .entries
+        .iter()
+        .filter(|entry| !is_local_yarn_entry(entry))
+        .map(|entry| ResolvedDep {
+            name: yarn_entry_name(entry).to_string(),
+            version: entry.version.to_string(),
+            dev: false,
+        })
+        .collect();
+    Ok(dedupe(deps))
 }
 
-/// Extract a package name from a yarn.lock descriptor header line, e.g.
-/// `"@scope/pkg@npm:^1.0.0, @scope/pkg@^2.0.0"` or `lodash@^4.17.21`.
+/// Whether a yarn entry is the project's own code (a workspace or a path on
+/// disk). Those are not registry packages, so they are never sent to OSV.
 #[must_use]
-fn yarn_name_from_descriptor(header: &str) -> Option<String> {
-    let first = header.split(',').next()?.trim().trim_matches('"');
-    let at = if let Some(rest) = first.strip_prefix('@') {
-        let slash = rest.find('/')?;
-        rest[slash..].find('@').map(|i| slash + i + 1)?
-    } else {
-        first.find('@')?
-    };
-    let name = &first[..at];
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
+fn is_local_yarn_entry(entry: &yarn_lock_parser::Entry<'_>) -> bool {
+    entry.descriptors.iter().any(|(_, range)| {
+        ["workspace:", "link:", "portal:", "file:"]
+            .iter()
+            .any(|protocol| range.starts_with(protocol))
+    })
+}
+
+/// The registry name of a yarn entry, following aliases.
+#[must_use]
+pub fn yarn_entry_name<'a>(entry: &yarn_lock_parser::Entry<'a>) -> &'a str {
+    entry
+        .descriptors
+        .first()
+        .map_or(entry.name, |&(name, range)| real_name(name, range))
 }
 
 /// Parse the modern text `bun.lock` (JSONC). The `packages` object maps a key to
 /// an array whose first element is the `name@version` descriptor.
-#[must_use]
-pub fn parse_bun_lock(content: &str) -> Vec<ResolvedDep> {
-    let parsed: Result<Option<serde_json::Value>, _> =
-        jsonc_parser::parse_to_serde_value(content, &jsonc_parser::ParseOptions::default());
-    let Ok(Some(value)) = parsed else {
-        return Vec::new();
-    };
+///
+/// # Errors
+///
+/// Returns a message when the content is not valid JSONC.
+pub fn parse_bun_lock(content: &str) -> Result<Vec<ResolvedDep>, String> {
+    let value: serde_json::Value =
+        jsonc_parser::parse_to_serde_value(content, &jsonc_parser::ParseOptions::default())
+            .map_err(|e| e.to_string())?
+            .ok_or("the file is empty")?;
     let mut deps = Vec::new();
     if let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) {
         for entry in packages.values() {
@@ -340,7 +392,7 @@ pub fn parse_bun_lock(content: &str) -> Vec<ResolvedDep> {
             }
         }
     }
-    dedupe(deps)
+    Ok(dedupe(deps))
 }
 
 #[cfg(test)]
@@ -392,7 +444,7 @@ snapshots:
     dependencies:
       react: 18.2.0
 ";
-        let deps = parse_pnpm_lock(content);
+        let deps = parse_pnpm_lock(content).unwrap();
         assert!(deps.contains(&ResolvedDep {
             name: "lodash".into(),
             version: "4.17.20".into(),
@@ -411,6 +463,28 @@ snapshots:
     }
 
     #[test]
+    fn pnpm_lock_with_a_tooling_document() {
+        let content = "\
+---
+lockfileVersion: '9.0'
+packages:
+  pnpm@12.29.0:
+    resolution: {integrity: sha512-x}
+---
+lockfileVersion: '9.0'
+packages:
+  lodash@4.17.20:
+    resolution: {integrity: sha512-x}
+";
+        let names: Vec<String> = parse_pnpm_lock(content)
+            .unwrap()
+            .into_iter()
+            .map(|dep| dep.name)
+            .collect();
+        assert_eq!(names, ["lodash", "pnpm"]);
+    }
+
+    #[test]
     fn npm_lock_v3_packages() {
         let content = r#"{
   "lockfileVersion": 3,
@@ -421,7 +495,7 @@ snapshots:
     "node_modules/a/node_modules/b": { "version": "2.0.0" }
   }
 }"#;
-        let deps = parse_npm_lock(content);
+        let deps = parse_npm_lock(content).unwrap();
         assert!(deps.contains(&ResolvedDep {
             name: "lodash".into(),
             version: "4.17.20".into(),
@@ -443,7 +517,10 @@ snapshots:
     #[test]
     fn yarn_lock_classic() {
         let content = "\
+# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
 # yarn lockfile v1
+
+
 lodash@^4.17.0:
   version \"4.17.20\"
   resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.20.tgz\"
@@ -451,7 +528,7 @@ lodash@^4.17.0:
 \"@scope/pkg@^1.0.0\", \"@scope/pkg@^1.2.0\":
   version \"1.2.3\"
 ";
-        let deps = parse_yarn_lock(content);
+        let deps = parse_yarn_lock(content).unwrap();
         assert!(deps.contains(&ResolvedDep {
             name: "lodash".into(),
             version: "4.17.20".into(),
@@ -467,16 +544,67 @@ lodash@^4.17.0:
     #[test]
     fn yarn_lock_berry() {
         let content = "\
+# This file is generated by running \"yarn install\" inside your project.
+# Manual changes might be lost - proceed with caution!
+
+__metadata:
+  version: 8
+  cacheKey: 10c0
+
 \"lodash@npm:^4.17.0\":
   version: 4.17.20
   resolution: \"lodash@npm:4.17.20\"
+  languageName: node
+  linkType: hard
+
+\"my-app@workspace:.\":
+  version: 0.0.0-use.local
+  resolution: \"my-app@workspace:.\"
+  languageName: unknown
+  linkType: soft
 ";
-        let deps = parse_yarn_lock(content);
+        let deps = parse_yarn_lock(content).unwrap();
         assert!(deps.contains(&ResolvedDep {
             name: "lodash".into(),
             version: "4.17.20".into(),
             dev: false
         }));
+    }
+
+    #[test]
+    fn yarn_berry_skips_own_workspaces() {
+        let content = "\
+# This file is generated by running \"yarn install\" inside your project.
+# Manual changes might be lost - proceed with caution!
+
+__metadata:
+  version: 8
+
+\"my-app@workspace:.\":
+  version: 0.0.0-use.local
+  resolution: \"my-app@workspace:.\"
+  languageName: unknown
+  linkType: soft
+";
+        assert!(parse_yarn_lock(content).unwrap().is_empty());
+    }
+
+    #[test]
+    fn aliases_resolve_to_the_registry_name() {
+        assert_eq!(real_name("old", "npm:lodash@4.17.15"), "lodash");
+        assert_eq!(real_name("old", "npm:@scope/pkg@^1"), "@scope/pkg");
+        assert_eq!(real_name("lodash", "npm:^4.17.0"), "lodash");
+        assert_eq!(real_name("lodash", "^4.17.0"), "lodash");
+
+        let lodash = ResolvedDep {
+            name: "lodash".into(),
+            version: "4.17.15".into(),
+            dev: false,
+        };
+        let v3 = r#"{"packages": {"node_modules/old": {"name": "lodash", "version": "4.17.15"}}}"#;
+        let v1 = r#"{"dependencies": {"old": {"version": "npm:lodash@4.17.15"}}}"#;
+        assert_eq!(parse_npm_lock(v3).unwrap(), vec![lodash.clone()]);
+        assert_eq!(parse_npm_lock(v1).unwrap(), vec![lodash]);
     }
 
     #[test]
@@ -488,7 +616,7 @@ lodash@^4.17.0:
     "@scope/pkg": ["@scope/pkg@1.2.3", {}, "sha512-y"]
   }
 }"#;
-        let deps = parse_bun_lock(content);
+        let deps = parse_bun_lock(content).unwrap();
         assert!(deps.contains(&ResolvedDep {
             name: "lodash".into(),
             version: "4.17.20".into(),
@@ -520,9 +648,19 @@ lodash@^4.17.0:
     }
 
     #[test]
-    fn empty_or_garbage_degrades() {
-        assert!(parse_npm_lock("{ broken").is_empty());
-        assert!(parse_bun_lock("{ broken").is_empty());
-        assert!(parse_yarn_lock("").is_empty());
+    fn garbage_is_an_error() {
+        assert!(parse_pnpm_lock("<<<<<<< HEAD").is_err());
+        assert!(parse_npm_lock("{ broken").is_err());
+        assert!(parse_bun_lock("{ broken").is_err());
+        assert!(parse_yarn_lock("not a lockfile").is_err());
+    }
+
+    #[test]
+    fn corrupt_lockfile_is_not_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(resolve_lockfile(dir.path()).unwrap().is_none());
+        std::fs::write(dir.path().join("package-lock.json"), "{ broken").unwrap();
+        let err = resolve_lockfile(dir.path()).unwrap_err();
+        assert!(err.contains("package-lock.json"), "{err}");
     }
 }

@@ -12,14 +12,25 @@
 //! one valid chain to that package name, not necessarily the one carrying the
 //! exact vulnerable version — a deliberate v0.2 simplification.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::lockfile::LockfileKind;
+use petgraph::algo::astar;
+use petgraph::graph::{DiGraph, NodeIndex};
+use petgraph::visit::{Dfs, Reversed};
 
-/// A name-level dependency graph: parent package name → child package names.
+use crate::lockfile::{
+    LockfileKind, npm_entry_name, pnpm_documents, real_name, split_name_version, yarn_entry_name,
+};
+
+/// Parent → child package-name pairs. Ordered, so that equally short paths are
+/// always reported the same way from one run to the next.
+type Edges = BTreeSet<(String, String)>;
+
+/// A name-level dependency graph: parent package → child packages.
 #[derive(Debug, Default)]
 pub struct DepGraph {
-    edges: HashMap<String, HashSet<String>>,
+    graph: DiGraph<String, ()>,
+    nodes: HashMap<String, NodeIndex>,
 }
 
 impl DepGraph {
@@ -34,13 +45,20 @@ impl DepGraph {
             LockfileKind::Yarn => yarn_edges(content),
             LockfileKind::Bun => bun_edges(content),
         };
-        Self { edges }
+        let mut out = Self::default();
+        for (parent, child) in edges.unwrap_or_default() {
+            let parent = out.node(parent);
+            let child = out.node(child);
+            out.graph.add_edge(parent, child, ());
+        }
+        out
     }
 
-    /// Whether the graph has any edges (i.e. path-finding can work).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.edges.is_empty()
+    fn node(&mut self, name: String) -> NodeIndex {
+        *self
+            .nodes
+            .entry(name)
+            .or_insert_with_key(|name| self.graph.add_node(name.clone()))
     }
 
     /// Shortest chain of package names from any `root` (a direct dependency) to
@@ -51,225 +69,169 @@ impl DepGraph {
         if roots.contains(target) {
             return Some(vec![target.to_string()]);
         }
-        // BFS from a synthetic super-source over all roots.
-        let mut prev: HashMap<&str, &str> = HashMap::new();
-        let mut queue: VecDeque<&str> = VecDeque::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for root in roots {
-            queue.push_back(root.as_str());
-            seen.insert(root.as_str());
-        }
-        while let Some(node) = queue.pop_front() {
-            if let Some(children) = self.edges.get(node) {
-                for child in children {
-                    if child == target {
-                        // Reconstruct the chain root → … → node → target.
-                        let mut chain = vec![target.to_string()];
-                        let mut cur = node;
-                        chain.push(cur.to_string());
-                        while let Some(&p) = prev.get(cur) {
-                            chain.push(p.to_string());
-                            cur = p;
-                        }
-                        chain.reverse();
-                        return Some(chain);
-                    }
-                    if seen.insert(child.as_str()) {
-                        prev.insert(child.as_str(), node);
-                        queue.push_back(child.as_str());
-                    }
-                }
+        // Walk up from the target until the nearest root.
+        let (_, chain) = astar(
+            Reversed(&self.graph),
+            *self.nodes.get(target)?,
+            |node| roots.contains(&self.graph[node]),
+            |_| 1u32,
+            |_| 0,
+        )?;
+        Some(
+            chain
+                .into_iter()
+                .rev()
+                .map(|node| self.graph[node].clone())
+                .collect(),
+        )
+    }
+
+    /// Every package name reachable from `roots`, including the roots.
+    #[must_use]
+    pub fn reachable(&self, roots: &HashSet<String>) -> HashSet<String> {
+        let mut found = roots.clone();
+        let mut dfs = Dfs::empty(&self.graph);
+        for root in roots.iter().filter_map(|name| self.nodes.get(name)) {
+            dfs.move_to(*root);
+            while let Some(node) = dfs.next(&self.graph) {
+                found.insert(self.graph[node].clone());
             }
         }
-        None
+        found
     }
 }
 
 /// Add a parent→child edge.
-fn add(edges: &mut HashMap<String, HashSet<String>>, parent: &str, child: &str) {
+fn add(edges: &mut Edges, parent: &str, child: &str) {
     if parent.is_empty() || child.is_empty() || parent == child {
         return;
     }
-    edges
-        .entry(parent.to_string())
-        .or_default()
-        .insert(child.to_string());
-}
-
-/// Package name from a lockfile key like `@scope/pkg@1.2.3(peer)` or `lodash@4.1`.
-#[must_use]
-fn name_from_key(raw: &str) -> Option<String> {
-    let key = raw.trim().trim_start_matches('/');
-    if key.is_empty() {
-        return None;
-    }
-    let end = if let Some(rest) = key.strip_prefix('@') {
-        let slash = rest.find('/')?;
-        rest[slash..].find('@').map_or(key.len(), |i| slash + i + 1)
-    } else {
-        key.find('@').unwrap_or(key.len())
-    };
-    let name = &key[..end];
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
+    edges.insert((parent.to_string(), child.to_string()));
 }
 
 /// pnpm: `snapshots` / `packages` keys carry the parent; each entry's
-/// `dependencies` / `optionalDependencies` maps name children.
+/// `dependencies` / `optionalDependencies` maps name children. An aliased child's
+/// value is the full `name@version` key instead of a bare version.
 #[must_use]
-fn pnpm_edges(content: &str) -> HashMap<String, HashSet<String>> {
-    let mut edges = HashMap::new();
-    let Ok(value) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(content) else {
-        return edges;
-    };
-    let Some(root) = value.as_mapping() else {
-        return edges;
-    };
-    for section in ["snapshots", "packages"] {
-        let Some(map) = root.get(section).and_then(serde_yaml_ng::Value::as_mapping) else {
+fn pnpm_edges(content: &str) -> Option<Edges> {
+    let documents = pnpm_documents(content).ok()?;
+    let mut edges = Edges::new();
+    for section in documents
+        .iter()
+        .flat_map(|doc| [doc.get("snapshots"), doc.get("packages")])
+    {
+        let Some(map) = section.and_then(serde_yaml_ng::Value::as_mapping) else {
             continue;
         };
         for (key, entry) in map {
-            let Some(parent) = key.as_str().and_then(name_from_key) else {
-                continue;
-            };
-            let Some(entry_map) = entry.as_mapping() else {
+            let Some((parent, _)) = key.as_str().and_then(split_name_version) else {
                 continue;
             };
             for dep_section in ["dependencies", "optionalDependencies"] {
-                if let Some(deps) = entry_map
+                let Some(deps) = entry
                     .get(dep_section)
                     .and_then(serde_yaml_ng::Value::as_mapping)
-                {
-                    for child in deps.keys().filter_map(serde_yaml_ng::Value::as_str) {
-                        add(&mut edges, &parent, child);
-                    }
+                else {
+                    continue;
+                };
+                for (child, resolved) in deps {
+                    let Some(child) = child.as_str() else {
+                        continue;
+                    };
+                    let alias = resolved
+                        .as_str()
+                        .and_then(|r| r.split('(').next())
+                        .and_then(split_name_version);
+                    add(
+                        &mut edges,
+                        &parent,
+                        alias.as_ref().map_or(child, |(name, _)| name),
+                    );
                 }
             }
         }
     }
-    edges
+    Some(edges)
+}
+
+/// Add an edge for each entry of `entry[section]`, a JSON `name → spec` map.
+fn add_json_deps(edges: &mut Edges, parent: &str, entry: &serde_json::Value, section: &str) {
+    if let Some(deps) = entry.get(section).and_then(serde_json::Value::as_object) {
+        for (child, spec) in deps {
+            add(
+                edges,
+                parent,
+                real_name(child, spec.as_str().unwrap_or_default()),
+            );
+        }
+    }
 }
 
 /// npm v2/v3: `packages` keys are `node_modules/<name>` paths; each entry's
 /// `dependencies` / `optionalDependencies` maps name children.
 #[must_use]
-fn npm_edges(content: &str) -> HashMap<String, HashSet<String>> {
-    let mut edges = HashMap::new();
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(content) else {
-        return edges;
-    };
-    let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) else {
-        return edges;
-    };
-    for (path, entry) in packages {
-        // Root entry "" has no node_modules segment; its name is the project.
-        let parent = if path.is_empty() {
-            String::new()
-        } else if let Some(tail) = path.rsplit("node_modules/").next() {
-            tail.trim_matches('/').to_string()
-        } else {
+fn npm_edges(content: &str) -> Option<Edges> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    let mut edges = Edges::new();
+    for (path, entry) in value.get("packages")?.as_object()? {
+        // The root and workspace members are the project itself, not parents.
+        let Some(parent) = npm_entry_name(path, entry) else {
             continue;
         };
-        for dep_section in ["dependencies", "optionalDependencies"] {
-            if let Some(deps) = entry.get(dep_section).and_then(serde_json::Value::as_object) {
-                for child in deps.keys() {
-                    add(&mut edges, &parent, child);
-                }
-            }
+        for section in ["dependencies", "optionalDependencies"] {
+            add_json_deps(&mut edges, &parent, entry, section);
         }
     }
-    edges
+    Some(edges)
 }
 
-/// yarn.lock: a descriptor header names the parent; an indented `dependencies:`
-/// block lists children (both classic `name "range"` and berry `name: range`).
+/// yarn.lock: each entry lists its own dependencies.
 #[must_use]
-fn yarn_edges(content: &str) -> HashMap<String, HashSet<String>> {
-    let mut edges = HashMap::new();
-    let mut parent: Option<String> = None;
-    let mut in_deps = false;
-    for line in content.lines() {
-        if line.is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let indent = line.len() - line.trim_start().len();
-        if indent == 0 && line.trim_end().ends_with(':') {
-            parent = yarn_name_from_descriptor(line.trim_end().trim_end_matches(':'));
-            in_deps = false;
-            continue;
-        }
-        let trimmed = line.trim();
-        if indent <= 2 {
-            in_deps = trimmed.starts_with("dependencies:")
-                || trimmed.starts_with("optionalDependencies:");
-            continue;
-        }
-        if in_deps && indent >= 4
-            && let Some(parent) = parent.as_deref()
-        {
-            // `  "@scope/x" "^1.0.0"` or `  name: ^1.0.0`
-            let child_raw = trimmed
-                .split_once([' ', ':'])
-                .map_or(trimmed, |(h, _)| h);
-            let child = child_raw.trim().trim_matches('"');
-            if !child.is_empty() {
-                add(&mut edges, parent, child);
-            }
+fn yarn_edges(content: &str) -> Option<Edges> {
+    let lockfile = yarn_lock_parser::parse_str(content).ok()?;
+    let mut edges = Edges::new();
+    for entry in &lockfile.entries {
+        let parent = yarn_entry_name(entry);
+        for (child, spec) in entry.dependencies.iter().chain(&entry.optional_dependencies) {
+            add(&mut edges, parent, real_name(child, spec));
         }
     }
-    edges
+    Some(edges)
 }
 
-/// Extract the parent name from a yarn descriptor header (first comma-separated
-/// descriptor, version range stripped).
+/// bun.lock: each `packages` entry is an array whose first element is the
+/// `name@version` descriptor; the object element maps children by section.
 #[must_use]
-fn yarn_name_from_descriptor(header: &str) -> Option<String> {
-    let first = header.split(',').next()?.trim().trim_matches('"');
-    let at = if let Some(rest) = first.strip_prefix('@') {
-        let slash = rest.find('/')?;
-        rest[slash..].find('@').map(|i| slash + i + 1)?
-    } else {
-        first.find('@')?
-    };
-    let name = &first[..at];
-    if name.is_empty() {
-        None
-    } else {
-        Some(name.to_string())
-    }
-}
-
-/// bun.lock: each `packages` entry is an array; the object element may carry a
-/// `dependencies` map naming children.
-#[must_use]
-fn bun_edges(content: &str) -> HashMap<String, HashSet<String>> {
-    let mut edges = HashMap::new();
-    let parsed: Result<Option<serde_json::Value>, _> =
-        jsonc_parser::parse_to_serde_value(content, &jsonc_parser::ParseOptions::default());
-    let Ok(Some(value)) = parsed else {
-        return edges;
-    };
-    let Some(packages) = value.get("packages").and_then(serde_json::Value::as_object) else {
-        return edges;
-    };
-    for (key, entry) in packages {
-        let parent = name_from_key(key).unwrap_or_else(|| key.clone());
-        let serde_json::Value::Array(arr) = entry else {
+fn bun_edges(content: &str) -> Option<Edges> {
+    let value: serde_json::Value =
+        jsonc_parser::parse_to_serde_value(content, &jsonc_parser::ParseOptions::default())
+            .ok()??;
+    let mut edges = Edges::new();
+    for entry in value.get("packages")?.as_object()?.values() {
+        let Some((parent, _)) = entry
+            .get(0)
+            .and_then(serde_json::Value::as_str)
+            .and_then(split_name_version)
+        else {
             continue;
         };
-        for element in arr {
-            if let Some(deps) = element.get("dependencies").and_then(serde_json::Value::as_object) {
-                for child in deps.keys() {
-                    add(&mut edges, &parent, child);
+        for info in entry.as_array().into_iter().flatten() {
+            for section in ["dependencies", "optionalDependencies"] {
+                add_json_deps(&mut edges, &parent, info, section);
+            }
+            // bun installs a package's peers for it, except the optional ones.
+            let mut peers = info.clone();
+            for optional in info["optionalPeers"].as_array().into_iter().flatten() {
+                if let (Some(map), Some(name)) =
+                    (peers["peerDependencies"].as_object_mut(), optional.as_str())
+                {
+                    map.remove(name);
                 }
             }
+            add_json_deps(&mut edges, &parent, &peers, "peerDependencies");
         }
     }
-    edges
+    Some(edges)
 }
 
 #[cfg(test)]
@@ -329,6 +291,10 @@ snapshots:
     #[test]
     fn yarn_path_finds_transitive_chain() {
         let content = "\
+# THIS IS AN AUTOGENERATED FILE. DO NOT EDIT THIS FILE DIRECTLY.
+# yarn lockfile v1
+
+
 vite@^5.0.0:
   version \"5.0.0\"
   dependencies:
@@ -345,6 +311,24 @@ nanoid@^3.0.0:
         let g = DepGraph::from_lockfile(content, LockfileKind::Yarn);
         let path = g.path_to(&roots(&["vite"]), "nanoid").unwrap();
         assert_eq!(path, vec!["vite", "esbuild", "nanoid"]);
+    }
+
+    #[test]
+    fn reachable_follows_aliases_and_nested_bun_keys() {
+        let content = r#"{
+  "packages": {
+    "a": ["a@1.0.0", "", { "dependencies": { "old": "npm:lodash@4.17.15" } }, "sha512-x"],
+    "old": ["lodash@4.17.15", "", {}, "sha512-x"],
+    "a/b": ["b@2.0.0", "", {
+      "dependencies": { "c": "^1" },
+      "peerDependencies": { "peer": "*", "optional-peer": "*" },
+      "optionalPeers": ["optional-peer"]
+    }, "sha512-x"]
+  }
+}"#;
+        let g = DepGraph::from_lockfile(content, LockfileKind::Bun);
+        assert_eq!(g.reachable(&roots(&["a"])), roots(&["a", "lodash"]));
+        assert_eq!(g.reachable(&roots(&["b"])), roots(&["b", "c", "peer"]));
     }
 
     #[test]

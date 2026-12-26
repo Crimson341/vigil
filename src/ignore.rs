@@ -18,6 +18,8 @@
 
 use std::path::Path;
 
+use jiff::civil::Date;
+
 use crate::scan::AdvisoryFinding;
 
 /// One parsed `.vigilignore` entry.
@@ -27,15 +29,29 @@ pub struct IgnoreRule {
     pub matcher: String,
     /// Optional human reason (text after `#`).
     pub reason: Option<String>,
-    /// Optional expiry as days-from-epoch; `None` means never expires.
-    pub until_days: Option<i64>,
-    /// The raw expiry string, for messages.
-    pub until_raw: Option<String>,
+    /// When the rule stops muting.
+    pub until: Expiry,
+}
+
+/// The `until=` part of a rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Expiry {
+    /// No `until=` was given.
+    Never,
+    /// Mutes up to and including this day.
+    On(Date),
+    /// `until=` was not a real `YYYY-MM-DD` date. The rule does not mute: a typo
+    /// must not turn a temporary suppression into a permanent one.
+    Invalid(String),
 }
 
 impl IgnoreRule {
-    fn is_expired(&self, today_days: i64) -> bool {
-        self.until_days.is_some_and(|d| d < today_days)
+    fn is_active(&self, today: Date) -> bool {
+        match &self.until {
+            Expiry::Never => true,
+            Expiry::On(date) => today <= *date,
+            Expiry::Invalid(_) => false,
+        }
     }
 
     fn matches(&self, f: &AdvisoryFinding) -> bool {
@@ -72,16 +88,16 @@ impl IgnoreSet {
         Self { rules }
     }
 
-    /// Apply suppressions. `today_days` is days-from-epoch (so expiry is testable).
+    /// Apply suppressions. `today` is a parameter so expiry is testable.
     #[must_use]
-    pub fn apply(&self, findings: Vec<AdvisoryFinding>, today_days: i64) -> Evaluation {
+    pub fn apply(&self, findings: Vec<AdvisoryFinding>, today: Date) -> Evaluation {
         let mut kept = Vec::new();
         let mut suppressed = 0usize;
         let mut matched = vec![false; self.rules.len()];
 
         for finding in findings {
             let active_hit = self.rules.iter().enumerate().find(|(_, r)| {
-                r.matches(&finding) && !r.is_expired(today_days)
+                r.matches(&finding) && r.is_active(today)
             });
             if let Some((idx, _)) = active_hit {
                 matched[idx] = true;
@@ -107,17 +123,21 @@ impl IgnoreSet {
                 .as_deref()
                 .map(|r| format!(" ({r})"))
                 .unwrap_or_default();
-            if rule.is_expired(today_days) {
-                stale.push(format!(
-                    "ignore for '{}'{reason} expired on {} — it no longer suppresses",
+            match &rule.until {
+                Expiry::Invalid(raw) => stale.push(format!(
+                    "ignore for '{}'{reason} has an invalid date 'until={raw}' (expected \
+                     YYYY-MM-DD) — it does not suppress anything",
                     rule.matcher,
-                    rule.until_raw.as_deref().unwrap_or("?"),
-                ));
-            } else if !matched[idx] {
-                stale.push(format!(
+                )),
+                Expiry::On(date) if !rule.is_active(today) => stale.push(format!(
+                    "ignore for '{}'{reason} expired on {date} — it no longer suppresses",
+                    rule.matcher,
+                )),
+                _ if !matched[idx] => stale.push(format!(
                     "ignore for '{}'{reason} matched nothing — safe to remove",
                     rule.matcher,
-                ));
+                )),
+                _ => {}
             }
         }
 
@@ -143,55 +163,26 @@ fn parse_line(line: &str) -> Option<IgnoreRule> {
     };
     let mut tokens = directive.split_whitespace();
     let matcher = tokens.next()?.to_string();
-    let mut until_raw = None;
-    let mut until_days = None;
-    for tok in tokens {
-        if let Some(date) = tok.strip_prefix("until=") {
-            until_days = parse_iso_date(date);
-            until_raw = Some(date.to_string());
-        }
-    }
+    let until = tokens
+        .filter_map(|tok| tok.strip_prefix("until="))
+        .next_back()
+        .map_or(Expiry::Never, |raw| {
+            raw.parse()
+                .map_or_else(|_| Expiry::Invalid(raw.to_string()), Expiry::On)
+        });
     Some(IgnoreRule {
         matcher,
         reason: reason.filter(|r| !r.is_empty()),
-        until_days,
-        until_raw,
+        until,
     })
 }
 
-/// Parse `YYYY-MM-DD` into days-from-epoch (1970-01-01). `None` if malformed.
+/// Today's date in UTC.
 #[must_use]
-fn parse_iso_date(s: &str) -> Option<i64> {
-    let mut parts = s.split('-');
-    let y: i64 = parts.next()?.parse().ok()?;
-    let m: u32 = parts.next()?.parse().ok()?;
-    let d: u32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
-        return None;
-    }
-    Some(days_from_civil(y, m, d))
-}
-
-/// Days from 1970-01-01 to the given civil date (Howard Hinnant's algorithm).
-#[must_use]
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400; // [0, 399]
-    let mp = i64::from(if m > 2 { m - 3 } else { m + 9 }); // [0, 11]
-    let doy = (153 * mp + 2) / 5 + i64::from(d) - 1; // [0, 365]
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
-    era * 146_097 + doe - 719_468
-}
-
-/// Today as days-from-epoch, from the system clock.
-#[must_use]
-pub fn today_days() -> i64 {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    (secs / 86_400) as i64
+pub fn today() -> Date {
+    jiff::tz::TimeZone::UTC
+        .to_datetime(jiff::Timestamp::now())
+        .date()
 }
 
 #[cfg(test)]
@@ -216,18 +207,11 @@ mod tests {
     }
 
     #[test]
-    fn date_epoch_is_zero() {
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
-        assert_eq!(days_from_civil(1970, 1, 2), 1);
-        assert_eq!(days_from_civil(2000, 1, 1), 10957);
-    }
-
-    #[test]
     fn parse_line_with_reason_and_expiry() {
         let r = parse_line("CVE-2021-23337  until=2026-12-31  # no fix yet").unwrap();
         assert_eq!(r.matcher, "CVE-2021-23337");
         assert_eq!(r.reason.as_deref(), Some("no fix yet"));
-        assert_eq!(r.until_days, Some(days_from_civil(2026, 12, 31)));
+        assert_eq!(r.until, Expiry::On(jiff::civil::date(2026, 12, 31)));
     }
 
     #[test]
@@ -251,7 +235,7 @@ mod tests {
             finding("GHSA-cccc", "lodash", &[]),
             finding("GHSA-dddd", "kept", &[]),
         ];
-        let ev = rules.apply(findings, today_days());
+        let ev = rules.apply(findings, today());
         assert_eq!(ev.suppressed, 3);
         assert_eq!(ev.kept.len(), 1);
         assert_eq!(ev.kept[0].package, "kept");
@@ -262,10 +246,32 @@ mod tests {
         let rules = IgnoreSet {
             rules: vec![parse_line("GHSA-aaaa until=2000-01-01").unwrap()],
         };
-        let ev = rules.apply(vec![finding("GHSA-aaaa", "x", &[])], today_days());
+        let ev = rules.apply(vec![finding("GHSA-aaaa", "x", &[])], today());
         assert_eq!(ev.suppressed, 0);
         assert_eq!(ev.kept.len(), 1);
         assert!(ev.stale.iter().any(|s| s.contains("expired")));
+    }
+
+    #[test]
+    fn rule_still_applies_on_its_last_day() {
+        let rules = IgnoreSet {
+            rules: vec![parse_line("GHSA-aaaa until=2026-12-31").unwrap()],
+        };
+        let on = |day| rules.apply(vec![finding("GHSA-aaaa", "x", &[])], day).suppressed;
+        assert_eq!(on(jiff::civil::date(2026, 12, 31)), 1);
+        assert_eq!(on(jiff::civil::date(2027, 1, 1)), 0);
+    }
+
+    #[test]
+    fn mistyped_expiry_does_not_suppress_forever() {
+        for typo in ["2026-13-01", "2026-02-30", "31/12/2026", "soon"] {
+            let rules = IgnoreSet {
+                rules: vec![parse_line(&format!("GHSA-aaaa until={typo}")).unwrap()],
+            };
+            let ev = rules.apply(vec![finding("GHSA-aaaa", "x", &[])], today());
+            assert_eq!(ev.suppressed, 0, "{typo}");
+            assert!(ev.stale[0].contains("invalid date"), "{typo}");
+        }
     }
 
     #[test]
@@ -273,7 +279,7 @@ mod tests {
         let rules = IgnoreSet {
             rules: vec![parse_line("GHSA-nope").unwrap()],
         };
-        let ev = rules.apply(vec![finding("GHSA-aaaa", "x", &[])], today_days());
+        let ev = rules.apply(vec![finding("GHSA-aaaa", "x", &[])], today());
         assert!(ev.stale.iter().any(|s| s.contains("matched nothing")));
     }
 }

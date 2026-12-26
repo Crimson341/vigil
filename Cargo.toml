@@ -24,8 +24,19 @@ semver = "1"
 colored = "3"
 rayon = "1"
 glob = "0.3"
+cvss = "3.0.0"
+yarn-lock-parser = "0.14.0"
+petgraph = "0.8.3"
+fnv = "1.0.7"
+jiff = { version = "1.1.1", default-features = false, features = ["std"] }
+backon = { version = "1.7.1", default-features = false, features = ["std-blocking-sleep"] }
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = "symbols"
+
+[dev-dependencies]
+assert_cmd = "2.2.2"
+httpmock = "0.9.1"
+tempfile = "3.27.0"

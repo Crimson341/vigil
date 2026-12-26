@@ -1,14 +1,14 @@
 //! Scan orchestration: discover → resolve → query (parallel) → render.
 
+use std::hash::Hasher;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use colored::Colorize;
-use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::lockfile::{self, ResolvedDep};
-use crate::osv::{self, AdvisorySeverity, OsvClient, OsvError};
+use crate::graph::DepGraph;
+use crate::lockfile::{self, LockfileKind, ResolvedDep, real_name};
+use crate::osv::{self, AdvisorySeverity, OsvClient};
 use crate::pkg;
 
 /// Exit code reserved for network failures.
@@ -82,16 +82,14 @@ pub struct Options {
 pub fn run(opts: &Options) -> i32 {
     let declared = collect_declared(&opts.root);
 
-    let (mut deps, lockfile_label, lockfile_kind, used_range_fallback) =
-        match lockfile::resolve_lockfile(&opts.root) {
-            Some(res) => (
-                res.deps,
-                Some(res.kind.label().to_string()),
-                Some(res.kind),
-                false,
-            ),
-            None => (range_fallback_deps(&declared), None, None, true),
-        };
+    let (mut deps, lockfile_kind, graph) = match lockfile::resolve_lockfile(&opts.root) {
+        Ok(Some(res)) => {
+            let graph = DepGraph::from_lockfile(&res.content, res.kind);
+            (res.deps, Some(res.kind), graph)
+        }
+        Ok(None) => (range_fallback_deps(&declared), None, DepGraph::default()),
+        Err(message) => return fail(&message, 2, opts.format),
+    };
 
     if deps.is_empty() {
         return fail(
@@ -101,7 +99,7 @@ pub fn run(opts: &Options) -> i32 {
         );
     }
 
-    annotate_dev(&mut deps, &declared, opts.prod_only);
+    annotate_dev(&mut deps, &declared, lockfile_kind, &graph);
     if opts.prod_only {
         deps.retain(|d| !d.dev);
     }
@@ -114,25 +112,26 @@ pub fn run(opts: &Options) -> i32 {
         std::time::Duration::from_secs(opts.max_age_secs),
         !opts.refresh,
     );
-    let query_errors = AtomicUsize::new(0);
-    let findings: Vec<AdvisoryFinding> = deps
-        .par_iter()
-        .flat_map(|dep| match client.query_npm(&dep.name, &dep.version) {
-            Ok(vulns) => vulns
-                .into_iter()
-                .map(|vuln| build_finding(&vuln, dep, &declared.direct))
-                .collect::<Vec<_>>(),
+    let mut query_errors = 0;
+    let mut findings: Vec<AdvisoryFinding> = Vec::new();
+    for (dep, result) in deps.iter().zip(client.query_npm(&deps)) {
+        match result {
+            Ok(vulns) => findings.extend(
+                vulns
+                    .iter()
+                    .map(|vuln| build_finding(vuln, dep, &declared.direct)),
+            ),
             Err(err) => {
-                if matches!(err, OsvError::Network(_)) {
-                    query_errors.fetch_add(1, Ordering::Relaxed);
+                // Usually one cause repeated for every package: say it once.
+                if query_errors == 0 && !opts.quiet {
+                    eprintln!("{} {err}", "warning:".yellow());
                 }
-                Vec::new()
+                query_errors += 1;
             }
-        })
-        .collect();
-    let query_errors = query_errors.into_inner();
+        }
+    }
 
-    if query_errors == packages_scanned && findings.is_empty() {
+    if query_errors > 0 && query_errors == packages_scanned && findings.is_empty() {
         return fail(
             "could not reach OSV.dev for any package (offline with a cold cache). \
              Run once online to warm the cache under .vigil/osv, or retry when connected.",
@@ -141,7 +140,6 @@ pub fn run(opts: &Options) -> i32 {
         );
     }
 
-    let mut findings = findings;
     findings.sort_by(|a, b| {
         b.severity
             .cmp(&a.severity)
@@ -152,14 +150,16 @@ pub fn run(opts: &Options) -> i32 {
     findings.dedup_by(|a, b| a.package == b.package && a.version == b.version && a.osv_id == b.osv_id);
 
     // Reconstruct the "why is this here" path for each transitive finding.
-    attach_paths(&mut findings, &opts.root, lockfile_kind, &declared.direct);
+    for finding in findings.iter_mut().filter(|f| !f.direct) {
+        finding.path = graph.path_to(&declared.direct, &finding.package);
+    }
 
     // Apply `.vigilignore` suppressions (unless disabled).
     let (findings, suppressed, stale) = if opts.no_ignore {
         (findings, 0, Vec::new())
     } else {
         let ignores = crate::ignore::IgnoreSet::load(&opts.root);
-        let ev = ignores.apply(findings, crate::ignore::today_days());
+        let ev = ignores.apply(findings, crate::ignore::today());
         (ev.kept, ev.suppressed, ev.stale)
     };
 
@@ -167,8 +167,8 @@ pub fn run(opts: &Options) -> i32 {
         schema_version: "1",
         advisory_findings: findings,
         packages_scanned,
-        lockfile: lockfile_label,
-        used_range_fallback,
+        lockfile: lockfile_kind.map(|kind| kind.label().to_string()),
+        used_range_fallback: lockfile_kind.is_none(),
         query_errors,
         suppressed,
     };
@@ -220,14 +220,15 @@ fn collect_declared(root: &Path) -> Declared {
             (pkg.dev_dependencies.as_ref(), true),
         ] {
             let Some(map) = map else { continue };
-            for (name, range) in map {
+            for (alias, range) in map {
+                let name = real_name(alias, range).to_string();
                 direct.insert(name.clone());
                 if is_dev {
                     dev.insert(name.clone());
                 } else {
                     prod.insert(name.clone());
                 }
-                ranges.push((name.clone(), range.clone(), is_dev));
+                ranges.push((name, range.clone(), is_dev));
             }
         }
     }
@@ -240,17 +241,25 @@ fn collect_declared(root: &Path) -> Declared {
     }
 }
 
-fn annotate_dev(deps: &mut [ResolvedDep], declared: &Declared, prod_only: bool) {
-    if !prod_only {
+/// Mark the packages that only the dev dependencies need.
+///
+/// npm records this in its lockfile, and the range fallback knows it from the
+/// manifest. The other lockfiles don't, so there a package is dev-only when the
+/// dependency graph reaches it from a dev dependency and from no production one.
+/// Anything the graph can't place stays production, so it is never skipped.
+fn annotate_dev(
+    deps: &mut [ResolvedDep],
+    declared: &Declared,
+    kind: Option<LockfileKind>,
+    graph: &DepGraph,
+) {
+    if matches!(kind, None | Some(LockfileKind::Npm)) {
         return;
     }
+    let prod = graph.reachable(&declared.prod);
+    let dev = graph.reachable(&declared.dev);
     for dep in deps.iter_mut() {
-        if dep.dev {
-            continue;
-        }
-        if declared.dev.contains(&dep.name) && !declared.prod.contains(&dep.name) {
-            dep.dev = true;
-        }
+        dep.dev = dev.contains(&dep.name) && !prod.contains(&dep.name);
     }
 }
 
@@ -307,42 +316,23 @@ fn build_finding(
     }
 }
 
-/// Fill in `path` for each transitive finding by walking the lockfile graph
-/// from the direct dependencies. No-op when the graph can't be built (e.g. range
-/// fallback) — transitive findings then render without a chain.
-fn attach_paths(
-    findings: &mut [AdvisoryFinding],
-    root: &Path,
-    kind: Option<lockfile::LockfileKind>,
-    direct: &std::collections::HashSet<String>,
-) {
-    let Some(kind) = kind else { return };
-    let Ok(content) = std::fs::read_to_string(root.join(kind.filename())) else {
-        return;
-    };
-    let graph = crate::graph::DepGraph::from_lockfile(&content, kind);
-    if graph.is_empty() {
-        return;
-    }
-    for finding in findings.iter_mut() {
-        if finding.direct {
-            continue;
-        }
-        finding.path = graph.path_to(direct, &finding.package);
-    }
-}
-
+/// `0` without a gate. With one: `1` when a finding meets it, and otherwise
+/// [`NETWORK_EXIT_CODE`] if any package went unchecked, because a gate can't pass
+/// what it didn't look at.
 #[must_use]
 fn exit_code(output: &ScanOutput, fail_on: Option<AdvisorySeverity>) -> i32 {
-    if let Some(threshold) = fail_on
-        && output
-            .advisory_findings
-            .iter()
-            .any(|f| f.severity >= threshold)
+    let Some(threshold) = fail_on else { return 0 };
+    if output
+        .advisory_findings
+        .iter()
+        .any(|f| f.severity >= threshold)
     {
-        return 1;
+        1
+    } else if output.query_errors > 0 {
+        NETWORK_EXIT_CODE
+    } else {
+        0
     }
-    0
 }
 
 /// Print an error (JSON or plain) and return the exit code.
@@ -370,14 +360,37 @@ fn sarif_level(severity: AdvisorySeverity) -> &'static str {
     }
 }
 
+/// The score GitHub code scanning reads to label an alert critical/high/medium/low
+/// (without it, every alert shows only as an error or a warning). This is the
+/// floor of the tier, so the label always agrees with vigil's own.
+#[must_use]
+fn security_severity(severity: AdvisorySeverity) -> Option<&'static str> {
+    match severity {
+        AdvisorySeverity::Critical => Some("9.0"),
+        AdvisorySeverity::High => Some("7.0"),
+        AdvisorySeverity::Medium => Some("4.0"),
+        AdvisorySeverity::Low => Some("0.1"),
+        AdvisorySeverity::Unknown => None,
+    }
+}
+
+/// What to do about a finding.
+#[must_use]
+fn remedy(finding: &AdvisoryFinding) -> String {
+    if osv::is_malicious(&finding.osv_id) {
+        return "malicious package: remove it".to_string();
+    }
+    finding
+        .fixed_version
+        .as_deref()
+        .map_or_else(|| "no published fix".to_string(), |v| format!("upgrade to {v}"))
+}
+
 #[must_use]
 fn fnv_hex(input: &str) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in input.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    format!("{hash:016x}")
+    let mut hasher = fnv::FnvHasher::default();
+    hasher.write(input.as_bytes());
+    format!("{:016x}", hasher.finish())
 }
 
 #[must_use]
@@ -397,6 +410,10 @@ fn render_sarif(output: &ScanOutput) -> String {
                 .map(|cve| format!("external/cve/{}", cve.to_lowercase())),
         );
         tags.push(format!("external/osv/{}", finding.osv_id.to_lowercase()));
+        let mut properties = serde_json::json!({ "tags": tags });
+        if let Some(score) = security_severity(finding.severity) {
+            properties["security-severity"] = score.into();
+        }
         rules.push(serde_json::json!({
             "id": finding.osv_id,
             "shortDescription": {
@@ -405,7 +422,7 @@ fn render_sarif(output: &ScanOutput) -> String {
                 })
             },
             "helpUri": finding.advisory_url,
-            "properties": { "tags": tags },
+            "properties": properties,
             "defaultConfiguration": { "level": sarif_level(finding.severity) }
         }));
     }
@@ -414,13 +431,10 @@ fn render_sarif(output: &ScanOutput) -> String {
         .advisory_findings
         .iter()
         .map(|finding| {
-            let fix = finding
-                .fixed_version
-                .as_deref()
-                .map_or_else(|| "no published fix".to_string(), |v| format!("upgrade to {v}"));
             let message = format!(
                 "{}@{} is affected by {} ({}): {}",
-                finding.package, finding.version, finding.osv_id, finding.severity.label(), fix,
+                finding.package, finding.version, finding.osv_id, finding.severity.label(),
+                remedy(finding),
             );
             let fp = fnv_hex(&format!(
                 "{}@{}:{}",
@@ -478,25 +492,38 @@ fn print_human(output: &ScanOutput, stale: &[String], quiet: bool) {
             lockfile,
         );
     } else {
-        let mut critical = 0u32;
-        let mut high = 0u32;
-        let mut other = 0u32;
-        for f in &output.advisory_findings {
-            match f.severity {
-                AdvisorySeverity::Critical => critical += 1,
-                AdvisorySeverity::High => high += 1,
-                _ => other += 1,
-            }
-        }
+        let affected: std::collections::HashSet<_> = output
+            .advisory_findings
+            .iter()
+            .map(|f| (&f.package, &f.version))
+            .collect();
+        let counts: Vec<String> = [
+            AdvisorySeverity::Critical,
+            AdvisorySeverity::High,
+            AdvisorySeverity::Medium,
+            AdvisorySeverity::Low,
+            AdvisorySeverity::Unknown,
+        ]
+        .into_iter()
+        .filter_map(|tier| {
+            let count = output
+                .advisory_findings
+                .iter()
+                .filter(|f| f.severity == tier)
+                .count();
+            (count > 0).then(|| format!("{count} {}", tier.label()))
+        })
+        .collect();
         println!(
-            "{} {} known vulnerabilit{} across {} package(s) ({}):",
+            "{} {} known vulnerabilit{} in {} of {} package(s) ({}):",
             "!".red().bold(),
             output.advisory_findings.len(),
             if output.advisory_findings.len() == 1 { "y" } else { "ies" },
+            affected.len(),
             output.packages_scanned,
             lockfile,
         );
-        println!("  {critical} critical · {high} high · {other} other\n");
+        println!("  {}\n", counts.join(" · "));
         for f in &output.advisory_findings {
             let scope = if f.direct { "direct" } else { "transitive" };
             let dev = if f.dev { ", dev" } else { "" };
@@ -520,10 +547,17 @@ fn print_human(output: &ScanOutput, stale: &[String], quiet: bool) {
                 format!("{} ({})", f.osv_id, f.cve_ids.join(", "))
             };
             println!("      {ids}");
-            match &f.fixed_version {
-                Some(v) => println!("      {} {}", "fix:".green(), format!("upgrade to {v}").green()),
-                None => println!("      {}", "fix: no published fix".dimmed()),
-            }
+            let fix = format!("fix: {}", remedy(f));
+            println!(
+                "      {}",
+                if osv::is_malicious(&f.osv_id) {
+                    fix.bright_red().bold()
+                } else if f.fixed_version.is_some() {
+                    fix.green()
+                } else {
+                    fix.dimmed()
+                }
+            );
             println!("      {}", f.advisory_url.dimmed());
             println!();
         }
@@ -555,7 +589,7 @@ fn print_human(output: &ScanOutput, stale: &[String], quiet: bool) {
     }
     if output.query_errors > 0 {
         eprintln!(
-            "{} {} package(s) could not be queried against OSV (network errors). \
+            "{} {} package(s) could not be queried against OSV. \
              Those packages were NOT checked.",
             "note:".yellow(),
             output.query_errors,
@@ -616,6 +650,18 @@ mod tests {
     }
 
     #[test]
+    fn exit_code_gate_does_not_pass_unchecked_packages() {
+        let mut out = output_with(vec![finding(AdvisorySeverity::Medium, "a")]);
+        out.query_errors = 1;
+        assert_eq!(exit_code(&out, None), 0);
+        assert_eq!(exit_code(&out, Some(AdvisorySeverity::Medium)), 1);
+        assert_eq!(
+            exit_code(&out, Some(AdvisorySeverity::High)),
+            NETWORK_EXIT_CODE
+        );
+    }
+
+    #[test]
     fn exit_code_advisory_is_success() {
         let out = output_with(vec![finding(AdvisorySeverity::Critical, "a")]);
         assert_eq!(exit_code(&out, None), 0);
@@ -634,6 +680,7 @@ mod tests {
         let sarif = render_sarif(&out);
         assert!(sarif.contains("external/cve/cve-2021-1234"));
         assert!(sarif.contains("vigil/v1"));
+        assert!(sarif.contains("\"security-severity\": \"7.0\""));
         assert!(sarif.contains("\"level\": \"error\""));
     }
 

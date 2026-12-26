@@ -5,8 +5,8 @@ A command-line tool that checks your JavaScript/TypeScript dependencies for know
 It reads your lockfile (pnpm, npm, yarn, or bun), looks up every installed package in the [OSV.dev](https://osv.dev) vulnerability database, and tells you which ones have known problems and what version fixes them.
 
 ```
-! 6 known vulnerabilities across 1 package(s) (pnpm-lock.yaml):
-  0 critical · 3 high · 3 other
+! 5 known vulnerabilities in 1 of 1 package(s) (pnpm-lock.yaml):
+  3 high · 2 medium
 
   [high] lodash@4.17.15 (direct)
       Command Injection in lodash
@@ -18,6 +18,7 @@ It reads your lockfile (pnpm, npm, yarn, or bun), looks up every installed packa
 ## What it does
 
 - Finds vulnerable packages in your dependency tree
+- Flags known-malicious packages (OSV `MAL-` advisories), always as critical
 - Shows which version to upgrade to
 - For deep dependencies, shows what's pulling them in (e.g. `via vite › esbuild`)
 - Lets you ignore issues you've already handled (`.vigilignore`)
@@ -55,7 +56,7 @@ CVE-2021-23337   until=2026-12-31        # expires; re-surfaces after this date
 lodash                                   # mute every advisory for a package
 ```
 
-Expired suppressions stop muting (the finding returns) and dead ones (matched nothing) are reported as stale, so your ignore list doesn't rot. Use `--no-ignore` to report everything regardless.
+Dates are UTC, and a rule still applies on its `until` day. A rule whose date isn't a real `YYYY-MM-DD` date mutes nothing, and you get a warning. Expired suppressions stop muting (the finding returns) and dead ones (matched nothing) are reported as stale, so your ignore list doesn't rot. Use `--no-ignore` to report everything regardless.
 
 ### Exit codes
 
@@ -63,8 +64,8 @@ Expired suppressions stop muting (the finding returns) and dead ones (matched no
 |------|---------|
 | `0`  | Clean, or advisory mode (findings reported, no gate) |
 | `1`  | `--fail-on <severity>` threshold met |
-| `2`  | Setup error (no resolvable deps, bad SARIF path, …) |
-| `7`  | Offline with a cold cache — every OSV query failed |
+| `2`  | Setup error (no resolvable deps, unreadable lockfile, bad SARIF path, …) |
+| `7`  | OSV lookups failed: all of them, or any of them when `--fail-on` is set and nothing else met the threshold |
 
 ### Environment
 
@@ -76,6 +77,8 @@ Expired suppressions stop muting (the finding returns) and dead ones (matched no
 2. Ask OSV.dev which of those versions have known vulnerabilities.
 3. Print the results, with the fix version and (for deep dependencies) what pulls them in.
 
+`--prod-only` skips a package only when dev dependencies need it and production ones don't. npm records that in its lockfile; for pnpm, yarn, and bun, vigil works it out from the dependency graph.
+
 Results are cached under `.vigil/osv`, so repeat runs are fast. If there's no lockfile, it falls back to the `package.json` version ranges and warns you that the result isn't exact.
 
 ## Status
@@ -85,7 +88,7 @@ Works today on pnpm, npm, yarn, and bun projects, with human, JSON, and SARIF ou
 Planned:
 
 - `vigil fix` — auto-upgrade the lockfile to the fixed versions
-- License compliance + malicious-package (OSV `MAL-`) checks
+- License compliance checks
 - GitHub Action + scheduled re-scans (catch newly-published CVEs without a code change)
 - `--offline --db <path>` mode for air-gapped CI (downloadable OSV snapshot)
 - More ecosystems (OSV supports PyPI, crates.io, Go, …)
